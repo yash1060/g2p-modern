@@ -1,0 +1,138 @@
+version: "3.9"
+
+# G2P-Modern local development stack
+# Starts: OpenSearch, OpenSearch Dashboards, PostgreSQL, and the FastAPI app
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # OpenSearch — search & analytics engine (open-source Elasticsearch fork)
+  # ---------------------------------------------------------------------------
+  opensearch:
+    image: opensearchproject/opensearch:2.13.0
+    container_name: g2p-opensearch
+    environment:
+      - discovery.type=single-node
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - plugins.security.disabled=true       # disable TLS for local dev
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "9200:9200"
+      - "9600:9600"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    networks:
+      - g2p-net
+
+  # ---------------------------------------------------------------------------
+  # OpenSearch Dashboards — visualization UI (Kibana-compatible)
+  # ---------------------------------------------------------------------------
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.13.0
+    container_name: g2p-dashboards
+    ports:
+      - "5601:5601"
+    environment:
+      - OPENSEARCH_HOSTS=["http://opensearch:9200"]
+      - DISABLE_SECURITY_DASHBOARDS_PLUGIN=true
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    networks:
+      - g2p-net
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — metadata store (harvest run history, source configs)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: g2p-postgres
+    environment:
+      POSTGRES_DB: g2p
+      POSTGRES_USER: g2p
+      POSTGRES_PASSWORD: g2p_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U g2p"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - g2p-net
+
+  # ---------------------------------------------------------------------------
+  # G2P API — FastAPI application
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: g2p-api
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENSEARCH_HOST=opensearch
+      - OPENSEARCH_PORT=9200
+      - DATABASE_URL=postgresql://g2p:g2p_secret@postgres:5432/g2p
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - ONCOKB_API_KEY=${ONCOKB_API_KEY:-}
+      - DRY_RUN=false
+      - LOG_LEVEL=INFO
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./src:/app/src          # hot-reload in dev
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - g2p-net
+
+  # ---------------------------------------------------------------------------
+  # Harvest worker — runs a CIViC harvest on startup (demo / smoke test)
+  # ---------------------------------------------------------------------------
+  harvester-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: g2p-harvester-demo
+    environment:
+      - OPENSEARCH_HOST=opensearch
+      - OPENSEARCH_PORT=9200
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ONCOKB_API_KEY=${ONCOKB_API_KEY:-}
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    command: >
+      python -m src.pipeline.pipeline
+        --source civic
+        --limit 200
+        --opensearch-host opensearch
+    networks:
+      - g2p-net
+    profiles:
+      - demo    # only start with: docker compose --profile demo up
+
+
+volumes:
+  opensearch-data:
+  postgres-data:
+
+networks:
+  g2p-net:
+    driver: bridge
